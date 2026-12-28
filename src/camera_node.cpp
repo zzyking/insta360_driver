@@ -13,11 +13,13 @@
 // header.stamp is the SDK packet-arrival time mapped to ROS time; the in-camera
 // pipeline adds ~120 ms before that (not observable from the host).
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <thread>
 
 #include <ffmpeg_image_transport_msgs/msg/ffmpeg_packet.hpp>
 #include <rclcpp/rclcpp.hpp>
@@ -47,19 +49,20 @@ double monoNow() {
   return ts.tv_sec + ts.tv_nsec / 1e9;
 }
 
-bool usbSerialPresent(const std::string& serial) {
-  if (serial.empty()) return true;
+std::string readLine(const std::filesystem::path& path) {
+  std::string line;
+  std::ifstream file(path);
+  std::getline(file, line);
+  return line;
+}
+
+// An empty serial matches any Insta360 device.
+bool usbPresent(const std::string& serial) {
   std::error_code ec;
-  for (const auto& entry : std::filesystem::directory_iterator("/sys/bus/usb/devices", ec)) {
-    std::ifstream f(entry.path() / "serial");
-    if (!f) continue;
-    std::string line;
-    if (std::getline(f, line)) {
-      while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ')) {
-        line.pop_back();
-      }
-      if (line == serial) return true;
-    }
+  std::filesystem::directory_iterator it("/sys/bus/usb/devices", ec);
+  for (; !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
+    if (readLine(it->path() / "idVendor") != "2e1a") continue;
+    if (serial.empty() || readLine(it->path() / "serial") == serial) return true;
   }
   return false;
 }
@@ -126,6 +129,11 @@ class CameraNode : public rclcpp::Node {
       const auto colon = spec.find(':');
       cam->name = spec.substr(0, colon);
       cam->serial = (colon == std::string::npos) ? "" : spec.substr(colon + 1);
+      if (cam->serial.empty() && specs.size() > 1 && (allowPartialStart_ || autoReconnect_)) {
+        // "First found" could be another camera of this node that is already streaming.
+        RCLCPP_FATAL(get_logger(), "camera '%s' needs a serial to reconnect in a multi-camera node", cam->name.c_str());
+        throw std::invalid_argument("missing camera serial");
+      }
       cam->frameId = cam->name;
       cam->widthHint = width;
       cam->pubImage = create_publisher<Image>(cam->name + "/image_raw", qos);
@@ -135,48 +143,37 @@ class CameraNode : public rclcpp::Node {
       cameras_.push_back(std::move(cam));
     }
 
-    const int initRetries = allowPartialStart_ ? 1 : sharedOpts_.startRetries;
-    for (auto& c : cameras_) {
-      if (!tryStartCamera(*c, initRetries)) {
-        if (!allowPartialStart_) {
+    if (!allowPartialStart_) {
+      for (auto& c : cameras_) {
+        if (!tryStartCamera(*c)) {
           RCLCPP_FATAL(get_logger(), "camera '%s' start failed (bad serial? USB mode? another client? -> power cycle)", c->name.c_str());
-          for (auto& started : cameras_) started->reader.stop();
+          stopCameras();
           throw std::runtime_error("insta360 start failed");
         }
-        RCLCPP_WARN(get_logger(), "camera '%s' (serial=%s) offline at startup; continuing with remaining cameras", c->name.c_str(),
-                    c->serial.c_str());
       }
     }
-
     if (autoReconnect_ || allowPartialStart_) {
-      healthTimer_ = create_wall_timer(std::chrono::seconds(2), [this]() { healthCheck(); });
+      for (auto& c : cameras_) c->supervisor = std::thread([this, cam = c.get()]() { supervise(*cam); });
     }
 
     // Container teardown does not reliably run component destructors, so close
     // the sessions at rclcpp shutdown time (a dangling session wedges the camera).
-    shutdownCb_ = get_node_base_interface()->get_context()->add_on_shutdown_callback([this]() {
-      shuttingDown_.store(true);
-      std::lock_guard<std::mutex> lk(lifecycleMu_);
-      for (auto& c : cameras_) c->reader.stop();
-    });
+    shutdownCb_ = get_node_base_interface()->get_context()->add_on_shutdown_callback([this]() { stopCameras(); });
   }
 
   ~CameraNode() override {
-    shuttingDown_.store(true);
-    if (healthTimer_) healthTimer_->cancel();
     get_node_base_interface()->get_context()->remove_on_shutdown_callback(shutdownCb_);
-    std::lock_guard<std::mutex> lk(lifecycleMu_);
+    stopCameras();
     for (auto& c : cameras_) {
-      c->reader.stop();
       if (c->sws) sws_freeContext(c->sws);
     }
   }
 
  private:
   // Per-camera state. Streaming callbacks run on each camera's own SDK thread;
-  // start/stop transitions are serialized under lifecycleMu_.
+  // the supervisor thread, if any, starts and stops the reader.
   struct Camera {
-    std::string name, serial, frameId, encoding = "h264";
+    std::string name, serial, frameId;
     insta360::Reader reader;
     rclcpp::Publisher<Image>::SharedPtr pubImage;
     rclcpp::Publisher<FFMPEGPacket>::SharedPtr pubPacket;
@@ -187,61 +184,74 @@ class CameraNode : public rclcpp::Node {
     // rejects a wall-clock / AV_NOPTS_VALUE seed.
     int64_t pts = 0;
     std::atomic<double> lastFrameMono{0.0};
-    double lastAttemptMono = 0.0;
-    double lastWarnMono = 0.0;
+    std::thread supervisor;
   };
 
-  bool tryStartCamera(Camera& c, int retries) {
-    if (shuttingDown_.load() || c.reader.running()) return c.reader.running();
-    const double nowM = monoNow();
-    c.lastAttemptMono = nowM;
-    if (!usbSerialPresent(c.serial)) {
-      if (nowM - c.lastWarnMono >= 30.0) {
-        RCLCPP_WARN(get_logger(), "camera '%s' (serial=%s) not present on USB; waiting for hotplug", c.name.c_str(), c.serial.c_str());
-        c.lastWarnMono = nowM;
-      }
-      return false;
-    }
+  static const char* encoding(const Camera& c) { return c.reader.isH265() ? "hevc" : "h264"; }
 
+  bool tryStartCamera(Camera& c) {
+    // One start at a time: SDK discovery touches every connected camera.
+    std::lock_guard<std::mutex> lk(startMu_);
+    if (shuttingDown_.load()) return false;
     insta360::ReaderOptions opts = sharedOpts_;
     opts.serial = c.serial;
-    opts.startRetries = retries;
     const bool ok = c.reader.start(
         opts, [this, &c](const insta360::Frame& f) { publishFrame(c, f); },
         emitPackets_ ? [this, &c](const insta360::Packet& p) { publishPacket(c, p); } : insta360::PacketCallback());
-    if (!ok) {
-      if (nowM - c.lastWarnMono >= 30.0) {
-        RCLCPP_WARN(get_logger(), "camera '%s' (serial=%s) start failed; will retry every %.0fs", c.name.c_str(), c.serial.c_str(),
-                    reconnectIntervalSec_);
-        c.lastWarnMono = nowM;
-      }
-      return false;
-    }
-    c.encoding = c.reader.isH265() ? "hevc" : "h264";
+    if (!ok) return false;
     c.lastFrameMono.store(monoNow());
-    c.lastWarnMono = 0.0;
     RCLCPP_INFO(get_logger(), "camera '%s' streaming: serial=%s fw=%s mode=%s codec=%s", c.name.c_str(), c.reader.serial().c_str(),
-                c.reader.firmware().c_str(), mode_.c_str(), c.encoding.c_str());
+                c.reader.firmware().c_str(), mode_.c_str(), encoding(c));
     return true;
   }
 
-  void healthCheck() {
-    if (shuttingDown_.load()) return;
-    std::lock_guard<std::mutex> lk(lifecycleMu_);
-    const double nowM = monoNow();
-    for (auto& c : cameras_) {
-      if (shuttingDown_.load()) return;
-      if (c->reader.running()) {
-        if (!autoReconnect_) continue;
-        const double stale = nowM - c->lastFrameMono.load();
-        if (stale > stallTimeoutSec_) {
-          RCLCPP_WARN(get_logger(), "camera '%s' stalled %.1fs; closing session to auto-reconnect", c->name.c_str(), stale);
-          c->reader.stop();
-          c->lastAttemptMono = nowM;
-        }
-      } else if (nowM - c->lastAttemptMono >= reconnectIntervalSec_) {
-        tryStartCamera(*c, /*retries=*/1);
+  // One thread per camera, so a blocking SDK call on one camera delays neither
+  // the executor nor the shutdown of the others.
+  void supervise(Camera& c) {
+    double nextCheck = 0.0, retryDelay = reconnectIntervalSec_;
+    bool absent = false;
+    while (!shuttingDown_.load()) {
+      if (monoNow() < nextCheck) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        continue;
       }
+      double wait = 1.0;
+      if (c.reader.running()) {
+        const double stale = monoNow() - c.lastFrameMono.load();
+        if (autoReconnect_ && stale > stallTimeoutSec_) {
+          RCLCPP_WARN(get_logger(), "camera '%s' stalled %.1fs; closing session to auto-reconnect", c.name.c_str(), stale);
+          c.reader.stop();
+          wait = reconnectIntervalSec_;
+        }
+      } else if (!usbPresent(c.serial)) {
+        if (!absent)
+          RCLCPP_WARN(get_logger(), "camera '%s' (serial=%s) not present on USB; waiting for hotplug", c.name.c_str(), c.serial.c_str());
+        absent = true;
+        wait = retryDelay = reconnectIntervalSec_;
+      } else {
+        absent = false;
+        if (tryStartCamera(c)) {
+          retryDelay = reconnectIntervalSec_;
+        } else {
+          RCLCPP_WARN(get_logger(), "camera '%s' (serial=%s) start failed; retry delay %.0fs", c.name.c_str(), c.serial.c_str(),
+                      retryDelay);
+          // Back off: repeated open/close cycles can wedge the camera.
+          wait = retryDelay;
+          retryDelay = std::max(reconnectIntervalSec_, std::min(retryDelay * 2, 60.0));
+        }
+      }
+      nextCheck = monoNow() + wait;
+    }
+    c.reader.stop();
+  }
+
+  // The shutdown callback and the destructor may call this at the same time.
+  void stopCameras() {
+    shuttingDown_.store(true);
+    std::lock_guard<std::mutex> lk(stopMu_);
+    for (auto& c : cameras_) {
+      if (c->supervisor.joinable()) c->supervisor.join();
+      c->reader.stop();
     }
   }
 
@@ -311,7 +321,7 @@ class CameraNode : public rclcpp::Node {
     msg->header.frame_id = cam.frameId;
     msg->width = cam.widthHint;
     msg->height = cam.widthHint;  // fisheye modes are square
-    msg->encoding = cam.encoding;
+    msg->encoding = encoding(cam);
     msg->pts = cam.pts++;
     msg->flags = p.keyframe ? 1 : 0;
     msg->data.assign(p.data, p.data + p.size);
@@ -327,9 +337,8 @@ class CameraNode : public rclcpp::Node {
   double reconnectIntervalSec_ = 5.0;
   insta360::ReaderOptions sharedOpts_;
   std::atomic<bool> shuttingDown_{false};
-  std::mutex lifecycleMu_;
+  std::mutex startMu_, stopMu_;
   std::vector<std::unique_ptr<Camera>> cameras_;
-  rclcpp::TimerBase::SharedPtr healthTimer_;
   rclcpp::OnShutdownCallbackHandle shutdownCb_;
 };
 

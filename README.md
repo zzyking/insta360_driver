@@ -92,7 +92,8 @@ path silently degrades to normal DDS.)
 Parameters: `cameras` (list of `"name"` or `"name:serial"`; default one camera
 named after the node), `mode` (see Modes), `pixel_format` (bgr8|mono8), `sensor`
 (rear|front|all), `bitrate` (ignored in 720 mode, which streams ~4 Mbit/s),
-`publish_h264`, `allow_partial_start` (default `false`; if `true`, an offline camera logs a warning instead of aborting the other cameras in a multi-camera node), `auto_reconnect` (default `false`; if `true`, stalled cameras are cleanly closed after `stall_timeout_sec` [default `6.0`] and retried every `reconnect_interval_sec` [default `5.0`] once their USB serial reappears). Invalid mode, sensor, or timeout values fail
+`publish_h264`, and the reconnect settings under [Multiple cameras](#multiple-cameras).
+Invalid mode, sensor, or timeout values fail
 fast at startup rather than being forwarded to the camera (arbitrary resolution
 ids can wedge it). Image conversions are skipped while a topic has no subscribers.
 
@@ -115,6 +116,17 @@ ros2 run insta360_camera camera_node --ros-args \
 # /left_camera/image_raw  (frame_id "left_camera")
 # /right_camera/image_raw (frame_id "right_camera")
 ```
+
+By default the node exits if any camera fails to start, and a camera that drops
+out stays silent. To change that (with several cameras, each needs a serial):
+- `allow_partial_start` (default `false`): stream from the cameras that start and
+  keep retrying the others.
+- `auto_reconnect` (default `false`): close a camera that sends no frame for
+  `stall_timeout_sec` (default `6.0`), then reopen it.
+
+Retries run every `reconnect_interval_sec` (default `5.0`). If a camera is on USB
+but fails to start, the delay doubles up to 60 s, because repeated open/close
+cycles can wedge it. Cameras start one at a time, so a failing one can delay another.
 
 ## Reusing the reader without ROS
 
